@@ -4,7 +4,7 @@ from board_link import Board
 from team_audio import clip_list, get_clip
 
 TEAM = 22
-PORT = "COM4"
+PORT = "/dev/cu.usbmodem1101"
 BAUD = 2000000
 
 clips = clip_list(TEAM)
@@ -21,7 +21,8 @@ print("Samples:", len(x))
 print("Payload bytes:", len(payload))
 
 # Connect and stream
-board = Board(PORT, baud=BAUD)
+board = Board(PORT, baud=921600)
+
 
 try:
     result = board.stream(
@@ -31,7 +32,7 @@ try:
         scale=1.0,
         feat=False,
         store="none",
-        speed=1,
+        speed=0,
         samples_per_packet=320
     )
 
@@ -42,6 +43,7 @@ try:
 
     if result["send_seconds"] > 0:
         throughput = result["bytes_sent"] / result["send_seconds"]
+        print("Board rate:", round(result["bytes_sent"] / (result["board"]["ms"] / 1000), 2), "bytes/second")
         print("Throughput:", round(throughput, 2), "bytes/second")
 
     print("Board summary:", result["board"])
