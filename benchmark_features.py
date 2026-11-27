@@ -5,7 +5,7 @@ import numpy as np
 
 TEAM = 22
 CLIP_ID = 0
-PORT = "COM4"
+PORT = "/dev/cu.usbmodem1101"
 BAUD = 921600
 
 FS = 16000

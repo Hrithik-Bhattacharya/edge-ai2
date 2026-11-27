@@ -222,11 +222,26 @@ static void cmdInfo(Stream &s) {
 }
 
 static void cmdSave(Stream &s) {
-  // TODO Mission 2: write storeBuf (storeLen bytes) to the file REC_PATH with LittleFS,
-  // so the recording survives a power cut. Reply  OK SAVE n=<bytes> us=<time taken> crc=<crc32 hex>
-  // Clues: LittleFS.open(REC_PATH, "w"), f.write(ptr, len) in chunks, f.close(), crc32(storeBuf, storeLen).
-  // Before you write: does INFO's fs_total leave room? If not, which Tools settings decide it?
-  s.printf("ERR SAVE not written yet\n");
+  // Write the stored recording (storeBuf, storeLen bytes) to flash so it survives a power cut.
+  if (!storeBuf || storeLen == 0) { s.printf("ERR nothing stored\n"); return; }
+  if (!fsOk) { s.printf("ERR no filesystem\n"); return; }
+
+  uint32_t t0 = micros();
+  LittleFS.remove(REC_PATH);                            // free the old copy first, so the room is there
+  File f = LittleFS.open(REC_PATH, "w");
+  if (!f) { s.printf("ERR open failed\n"); return; }
+
+  size_t off = 0;
+  while (off < storeLen) {
+    size_t n = storeLen - off; if (n > 4096) n = 4096;  // write in 4 KB chunks
+    size_t w = f.write(storeBuf + off, n);
+    if (w != n) { f.close(); LittleFS.remove(REC_PATH); s.printf("ERR flash full at %u\n", (unsigned)off); return; }
+    off += n;
+  }
+  f.close();                                            // close = data really committed to flash
+
+  uint32_t us = micros() - t0;
+  s.printf("OK SAVE n=%u us=%u crc=%08x\n", (unsigned)storeLen, (unsigned)us, (unsigned)crc32(storeBuf, storeLen));
 }
 
 static void cmdDump(Stream &s, const char *where, bool crcOnly) {
@@ -288,7 +303,7 @@ void setup() {
   Serial0.begin(UART_BAUD_DEFAULT);
   Serial0.onReceiveError([](hardwareSerial_error_t) { uartErrors++; });
 #endif
-  fsOk = LittleFS.begin(true);
+    fsOk = LittleFS.begin(true, "/littlefs", 10, "ffat");
 }
 
 void loop() {
