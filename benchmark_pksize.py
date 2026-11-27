@@ -6,7 +6,7 @@ from team_audio import get_clip
 # ---------------- CONFIGURATION ----------------
 TEAM = 22
 CLIP_ID = 0
-PORT = "COM4"
+PORT = "/dev/cu.usbmodem5C372780361"
 BAUD = 921600
 FS = 16000
 FMT = "i16"
@@ -65,6 +65,7 @@ try:
             print("Packets sent:", row["packets"])
             print("Send time:", row["send_time"], "seconds")
             print("Throughput:", row["throughput"], "B/s")
+            print("Board rate:", round(result["bytes_sent"] / (summary["ms"] / 1000), 2), "B/s   board ms:", summary["ms"])
             print("Samples received:", row["samples"])
             print("CRC errors:", row["crc"])
             print("Sequence gaps:", row["gaps"])
