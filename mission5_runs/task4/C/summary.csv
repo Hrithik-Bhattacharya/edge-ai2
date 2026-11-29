@@ -1,0 +1,2 @@
+setting,test_clips,laptop_correct,board_correct,laptop_accuracy_pct,board_accuracy_pct,board_minus_laptop_pp,unchanged_predictions,changed_predictions,laptop_correct_to_board_wrong,laptop_wrong_to_board_correct,both_correct,both_wrong,zero_variance_dimensions
+C,48,33,10,68.75,20.833333333333332,-47.91666666666667,11,37,24,1,9,14,0
