@@ -1,0 +1,7 @@
+class,test_clips,laptop_correct,board_correct,laptop_accuracy_pct,board_accuracy_pct,board_minus_laptop_pp
+_silence,8,8,0,100.0,0.0,-100.0
+_unknown,8,7,8,87.5,100.0,12.5
+go,8,2,0,25.0,0.0,-25.0
+off,8,7,0,87.5,0.0,-87.5
+on,8,5,0,62.5,0.0,-62.5
+stop,8,4,2,50.0,25.0,-25.0

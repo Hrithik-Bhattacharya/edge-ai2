@@ -32,6 +32,8 @@
 static const uint32_t UART_BAUD_DEFAULT = 921600;
 static const char *REC_PATH = "/rec.bin";
 static const size_t MAX_PAYLOAD = 4096;
+static uint64_t nextSourceSample = 0;
+static uint64_t nextFrameStart = 0;
 
 // ---------------------------------------------------------------- CRC-32
 static uint32_t crcTable[256];
@@ -74,30 +76,41 @@ static void sendFrame(Stream &s, char type, uint32_t seq, const uint8_t *payload
   s.write(hdr, 9); if (len) s.write(payload, len); s.write((uint8_t *)&c, 4);
 }
 
-static void pushSamples(Stream &s, const uint8_t *p, size_t nbytes) {
+static void pushSamples(Stream &s, const uint8_t *p, size_t nbytes, uint64_t packetStart) {
   size_t n = nbytes / fmtBytes;
+  if (packetStart > nextSourceSample) {
+    fcount = 0;
+    uint64_t hop = feat.c.hop;
+    nextFrameStart = ((packetStart + hop - 1) / hop) * hop;
+  }
   for (size_t i = 0; i < n; i++) {
     float x;
     if (fmtBytes == 4) memcpy(&x, p + 4 * i, 4);
     else if (fmtBytes == 2) { int16_t q; memcpy(&q, p + 2 * i, 2); x = q * qmaxInv * scale; }
     else x = (int8_t)p[i] * qmaxInv * scale;
     if (!featOn) continue;
+    uint64_t sourceIndex = packetStart + i;
+    if (sourceIndex < nextFrameStart) {
+        continue;
+    }
     fbuf[fcount++] = x;
     if (fcount == feat.c.win) {
       uint32_t t = micros();
       feat.compute(fbuf, fout);
       uint32_t us = micros() - t;
       st.maxUs = max(st.maxUs, us); st.sumUs += us;
-      uint32_t first = st.samples + i + 1 - feat.c.win;   // index of the frame's first sample
+      uint32_t first = (uint32_t)nextFrameStart;   // index of the frame's first sample
       uint32_t frameNo = st.featSent++;
       static uint8_t pay[8 + 4 * 128];                     // first_sample, compute_us, features
       memcpy(pay, &first, 4); memcpy(pay + 4, &us, 4); memcpy(pay + 8, fout, 4 * feat.outSize());
       sendFrame(s, 'F', frameNo, pay, 8 + 4 * feat.outSize());
       memmove(fbuf, fbuf + feat.c.hop, sizeof(float) * (feat.c.win - feat.c.hop));
       fcount -= feat.c.hop;
+      nextFrameStart += feat.c.hop;
     }
   }
   st.samples += n;
+  nextSourceSample = packetStart + n;
 }
 
 static void finishStream(Stream &s, const char *why) {
@@ -124,83 +137,349 @@ static bool kv(const char *line, const char *key, char *out, size_t cap) {
 // Runs the whole binary session on one port. Returns when the stream ends.
 static void runStream(Stream &s, const char *line) {
   char v[24]; FeatCfg c;
+
   if (kv(line, "fs", v, sizeof v)) c.fs = atoi(v);
   if (kv(line, "win", v, sizeof v)) c.win = atoi(v);
   if (kv(line, "hop", v, sizeof v)) c.hop = atoi(v);
   if (kv(line, "nfft", v, sizeof v)) c.nfft = atoi(v);
   if (kv(line, "mels", v, sizeof v)) c.mels = atoi(v);
   if (kv(line, "mfcc", v, sizeof v)) c.mfcc = atoi(v);
-  strcpy(fmtName, "i16"); if (kv(line, "fmt", v, sizeof v)) { strncpy(fmtName, v, 3); fmtName[3] = 0; }
-  scale = 1.0f; if (kv(line, "scale", v, sizeof v)) scale = atof(v);
-  featOn = true; if (kv(line, "feat", v, sizeof v)) featOn = atoi(v) != 0;
-  if (!strcmp(fmtName, "f32")) { fmtBytes = 4; qmaxInv = 1; }
-  else if (!strcmp(fmtName, "i16")) { fmtBytes = 2; qmaxInv = 1.0f / 32767.0f; }
-  else if (!strcmp(fmtName, "i8")) { fmtBytes = 1; qmaxInv = 1.0f / 127.0f; }
-  else { s.printf("ERR fmt must be f32, i16 or i8\n"); return; }
-  if (!feat.begin(c)) { s.printf("ERR feature settings (nfft power of 2, win<=nfft, mels<=128, mfcc<=mels)\n"); return; }
-  fbuf = (float *)malloc(sizeof(float) * c.win); fout = (float *)malloc(sizeof(float) * feat.outSize());
+
+  strcpy(fmtName, "i16");
+
+  if (kv(line, "fmt", v, sizeof v)) {
+    strncpy(fmtName, v, 3);
+    fmtName[3] = 0;
+  }
+
+  scale = 1.0f;
+  if (kv(line, "scale", v, sizeof v))
+    scale = atof(v);
+
+  featOn = true;
+  if (kv(line, "feat", v, sizeof v))
+    featOn = atoi(v) != 0;
+
+  if (!strcmp(fmtName, "f32")) {
+    fmtBytes = 4;
+    qmaxInv = 1;
+  }
+  else if (!strcmp(fmtName, "i16")) {
+    fmtBytes = 2;
+    qmaxInv = 1.0f / 32767.0f;
+  }
+  else if (!strcmp(fmtName, "i8")) {
+    fmtBytes = 1;
+    qmaxInv = 1.0f / 127.0f;
+  }
+  else {
+    s.printf("ERR fmt must be f32, i16 or i8\n");
+    return;
+  }
+
+  // Validate nominal samples per packet
+  char sppText[160];
+
+  if (!kv(line, "spp", sppText, sizeof sppText)) {
+    s.printf("ERR missing spp\n");
+    return;
+  }
+
+  for (size_t i = 0; sppText[i] != '\0'; i++) {
+    if (sppText[i] < '0' || sppText[i] > '9') {
+      s.printf("ERR invalid spp\n");
+      return;
+    }
+  }
+
+  char *endPtr;
+  unsigned long spp = strtoul(sppText, &endPtr, 10);
+
+  if (endPtr == sppText || *endPtr != '\0' ||
+      spp == 0 || spp > MAX_PAYLOAD / fmtBytes) {
+    s.printf("ERR invalid spp\n");
+    return;
+  }
+
+  if (c.hop <= 0 || c.hop > c.win) {
+    s.printf("ERR hop must satisfy 0 < hop <= win\n");
+    return;
+  }
+
+  if (!feat.begin(c)) {
+    s.printf(
+      "ERR feature settings (nfft power of 2, "
+      "win<=nfft, mels<=128, mfcc<=mels)\n"
+    );
+    return;
+  }
+
+  fbuf = (float *)malloc(sizeof(float) * c.win);
+  fout = (float *)malloc(sizeof(float) * feat.outSize());
   fcount = 0;
 
-  char where[8] = "none"; size_t want = 0;
+  char where[8] = "none";
+  size_t want = 0;
+
   kv(line, "store", where, sizeof where);
-  if (kv(line, "max", v, sizeof v)) want = strtoul(v, nullptr, 10);
+
+  if (kv(line, "max", v, sizeof v))
+    want = strtoul(v, nullptr, 10);
+
   freeStore();
+
   if (strcmp(where, "none")) {
-    if (!want) { s.printf("ERR store needs max=<bytes>\n"); feat.end(); return; }
-    uint32_t caps = !strcmp(where, "psram") ? (MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
-                  : !strcmp(where, "sram") ? (MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) : 0;
-    if (!caps) { s.printf("ERR store must be none, sram or psram\n"); feat.end(); return; }
-    if (caps & MALLOC_CAP_SPIRAM && !psramFound()) { s.printf("ERR no psram (Tools > PSRAM)\n"); feat.end(); return; }
-    storeBuf = (uint8_t *)heap_caps_malloc(want, caps);
-    if (!storeBuf) {
-      s.printf("ERR alloc %s want=%u largest=%u\n", where, (unsigned)want,
-               (unsigned)heap_caps_get_largest_free_block(caps));
-      feat.end(); return;
+
+    if (!want) {
+      s.printf("ERR store needs max=<bytes>\n");
+      feat.end();
+      return;
     }
-    storeCap = want; strcpy(storeWhere, where);
+
+    uint32_t caps =
+        !strcmp(where, "psram")
+            ? (MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
+        : !strcmp(where, "sram")
+            ? (MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)
+        : 0;
+
+    if (!caps) {
+      s.printf("ERR store must be none, sram or psram\n");
+      feat.end();
+      return;
+    }
+
+    if (caps & MALLOC_CAP_SPIRAM && !psramFound()) {
+      s.printf("ERR no psram (Tools > PSRAM)\n");
+      feat.end();
+      return;
+    }
+
+    storeBuf = (uint8_t *)heap_caps_malloc(want, caps);
+
+    if (!storeBuf) {
+      s.printf(
+        "ERR alloc %s want=%u largest=%u\n",
+        where,
+        (unsigned)want,
+        (unsigned)heap_caps_get_largest_free_block(caps)
+      );
+
+      feat.end();
+      return;
+    }
+
+    storeCap = want;
+    strcpy(storeWhere, where);
   }
-  memset(&st, 0, sizeof st); st.lastSeq = -1; uartErrors = 0;
-  s.printf("READY fs=%d fmt=%s win=%d hop=%d nfft=%d out=%d feat=%d store=%s cap=%u\n",
-           c.fs, fmtName, c.win, c.hop, c.nfft, feat.outSize(), (int)featOn, storeWhere, (unsigned)storeCap);
+
+  memset(&st, 0, sizeof st);
+  uartErrors = 0;
+
+  uint64_t expectedSeq = 0;
+  nextSourceSample = 0;
+  nextFrameStart = 0;
+
+  bool sawShortData = false;
+
+  s.printf(
+    "READY fs=%d fmt=%s win=%d hop=%d nfft=%d "
+    "out=%d feat=%d store=%s cap=%u\n",
+    c.fs,
+    fmtName,
+    c.win,
+    c.hop,
+    c.nfft,
+    feat.outSize(),
+    (int)featOn,
+    storeWhere,
+    (unsigned)storeCap
+  );
 
   static uint8_t buf[9 + MAX_PAYLOAD + 4];
-  size_t have = 0; uint32_t lastByte = millis(); bool started = false;
+
+  size_t have = 0;
+  uint32_t lastByte = millis();
+  bool started = false;
+
   while (true) {
+
     int av = s.available();
+
     if (av <= 0) {
-      if (millis() - lastByte > 3000) { finishStream(s, "timeout"); return; }
-      delay(0); continue;
-    }
-    lastByte = millis();
-    if (!started) { st.t0 = millis(); started = true; }
-    // fill the frame buffer as far as needed
-    if (have < 2) {                                   // hunt for magic A5 5A
-      int b = s.read(); if (b < 0) continue;
-      if (have == 0 && b == 0xA5) buf[have++] = b;
-      else if (have == 1 && b == 0x5A) buf[have++] = b;
-      else have = (b == 0xA5) ? 1 : 0;
+
+      if (millis() - lastByte > 3000) {
+        finishStream(s, "timeout");
+        return;
+      }
+
+      delay(0);
       continue;
     }
-    size_t need = 9;
-    if (have >= 9) { uint16_t len; memcpy(&len, buf + 7, 2); if (len > MAX_PAYLOAD) { st.badLen++; have = 0; continue; } need = 9 + len + 4; }
-    size_t r = s.readBytes(buf + have, min((size_t)av, need - have));
-    have += r;
-    if (have < 9 || have < need || need == 9) continue;
-    // a whole frame
-    uint16_t len; uint32_t seq, crc; memcpy(&len, buf + 7, 2); memcpy(&seq, buf + 3, 4); memcpy(&crc, buf + 9 + len, 4);
-    char type = buf[2]; have = 0;
-    if (crc32(buf + 2, 7 + len) != crc) { st.badCrc++; continue; }
-    if ((int32_t)seq <= st.lastSeq) { st.dup++; continue; }
-    if (st.lastSeq >= 0 && (int32_t)seq != st.lastSeq + 1) st.seqGaps += seq - st.lastSeq - 1;
-    st.lastSeq = seq; st.framesOk++; st.tLast = millis();
-    if (type == 'E') { finishStream(s, "end"); return; }
-    if (type != 'D') continue;
-    if (storeBuf) {
-      size_t room = storeCap - storeLen, k = len < room ? len : room;
-      memcpy(storeBuf + storeLen, buf + 9, k); storeLen += k;
-      if (k < len) st.storeFull++;
+
+    lastByte = millis();
+
+    if (!started) {
+      st.t0 = millis();
+      started = true;
     }
-    pushSamples(s, buf + 9, len);
+
+    if (have < 2) {
+
+      int b = s.read();
+
+      if (b < 0)
+        continue;
+
+      if (have == 0 && b == 0xA5)
+        buf[have++] = b;
+
+      else if (have == 1 && b == 0x5A)
+        buf[have++] = b;
+
+      else
+        have = (b == 0xA5) ? 1 : 0;
+
+      continue;
+    }
+
+    size_t need = 9;
+
+    if (have >= 9) {
+
+      uint16_t len;
+      memcpy(&len, buf + 7, 2);
+
+      if (len > MAX_PAYLOAD) {
+        st.badLen++;
+        have = 0;
+        continue;
+      }
+
+      need = 9 + len + 4;
+    }
+
+    size_t r = s.readBytes(
+      buf + have,
+      min((size_t)av, need - have)
+    );
+
+    have += r;
+
+    if (have < 9 || have < need || need == 9)
+      continue;
+
+    uint16_t len;
+    uint32_t seq, crc;
+
+    memcpy(&len, buf + 7, 2);
+    memcpy(&seq, buf + 3, 4);
+    memcpy(&crc, buf + 9 + len, 4);
+
+    char type = buf[2];
+    have = 0;
+
+    if (crc32(buf + 2, 7 + len) != crc) {
+      st.badCrc++;
+      continue;
+    }
+
+    if (type != 'D' && type != 'E') {
+      st.badLen++;
+      continue;
+    }
+
+    if ((uint64_t)seq < expectedSeq) {
+      st.dup++;
+      continue;
+    }
+
+    const uint64_t maxSamples = 0xFFFFFFFFULL;
+    const uint64_t maxDataPackets = 0xFFFFFFFEULL;
+
+    uint64_t packetStart = (uint64_t)seq * spp;
+    uint64_t sampleCount = 0;
+    uint64_t packetEnd = packetStart;
+
+    if (type == 'D') {
+
+      if ((uint64_t)seq >= maxDataPackets) {
+        st.badLen++;
+        finishStream(s, "invalid");
+        return;
+      }
+
+      if (len == 0 ||
+          len % fmtBytes != 0 ||
+          len > spp * fmtBytes) {
+
+        st.badLen++;
+        continue;
+      }
+
+      sampleCount = len / fmtBytes;
+      packetEnd = packetStart + sampleCount;
+
+      if (packetEnd > maxSamples) {
+        st.badLen++;
+        finishStream(s, "invalid");
+        return;
+      }
+
+      if (sawShortData) {
+        st.badLen++;
+        finishStream(s, "invalid");
+        return;
+      }
+
+      if (sampleCount < spp) {
+        sawShortData = true;
+      }
+    }
+
+    if (type == 'E') {
+
+      uint64_t maxPackets =
+          (maxSamples + spp - 1) / spp;
+
+      if (len != 0 ||
+          (uint64_t)seq > maxPackets ||
+          (uint64_t)seq > maxDataPackets) {
+        st.badLen++;
+        continue;
+      }
+
+      if (sawShortData && (uint64_t)seq != expectedSeq) {
+        st.badLen++;
+        finishStream(s, "invalid");
+        return;
+      }
+    }
+
+    st.seqGaps += seq - expectedSeq;
+    expectedSeq = (uint64_t)seq + 1;
+
+    st.framesOk++;
+    st.tLast = millis();
+
+    if (type == 'E') {
+      finishStream(s, "end");
+      return;
+    }
+
+    if (storeBuf) {
+
+      size_t room = storeCap - storeLen;
+      size_t k = len < room ? len : room;
+
+      memcpy(storeBuf + storeLen, buf + 9, k);
+      storeLen += k;
+
+      if (k < len)
+        st.storeFull++;
+    }
+
+    pushSamples(s, buf + 9, len, packetStart);
   }
 }
 
@@ -222,11 +501,26 @@ static void cmdInfo(Stream &s) {
 }
 
 static void cmdSave(Stream &s) {
-  // TODO Mission 2: write storeBuf (storeLen bytes) to the file REC_PATH with LittleFS,
-  // so the recording survives a power cut. Reply  OK SAVE n=<bytes> us=<time taken> crc=<crc32 hex>
-  // Clues: LittleFS.open(REC_PATH, "w"), f.write(ptr, len) in chunks, f.close(), crc32(storeBuf, storeLen).
-  // Before you write: does INFO's fs_total leave room? If not, which Tools settings decide it?
-  s.printf("ERR SAVE not written yet\n");
+  // Write the stored recording (storeBuf, storeLen bytes) to flash so it survives a power cut.
+  if (!storeBuf || storeLen == 0) { s.printf("ERR nothing stored\n"); return; }
+  if (!fsOk) { s.printf("ERR no filesystem\n"); return; }
+
+  uint32_t t0 = micros();
+  LittleFS.remove(REC_PATH);                            // free the old copy first, so the room is there
+  File f = LittleFS.open(REC_PATH, "w");
+  if (!f) { s.printf("ERR open failed\n"); return; }
+
+  size_t off = 0;
+  while (off < storeLen) {
+    size_t n = storeLen - off; if (n > 4096) n = 4096;  // write in 4 KB chunks
+    size_t w = f.write(storeBuf + off, n);
+    if (w != n) { f.close(); LittleFS.remove(REC_PATH); s.printf("ERR flash full at %u\n", (unsigned)off); return; }
+    off += n;
+  }
+  f.close();                                            // close = data really committed to flash
+
+  uint32_t us = micros() - t0;
+  s.printf("OK SAVE n=%u us=%u crc=%08x\n", (unsigned)storeLen, (unsigned)us, (unsigned)crc32(storeBuf, storeLen));
 }
 
 static void cmdDump(Stream &s, const char *where, bool crcOnly) {
@@ -288,7 +582,7 @@ void setup() {
   Serial0.begin(UART_BAUD_DEFAULT);
   Serial0.onReceiveError([](hardwareSerial_error_t) { uartErrors++; });
 #endif
-  fsOk = LittleFS.begin(true);
+    fsOk = LittleFS.begin(true, "/littlefs", 10, "ffat");
 }
 
 void loop() {

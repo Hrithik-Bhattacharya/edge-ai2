@@ -6,7 +6,7 @@ from team_audio import get_clip
 # ---------------- CONFIGURATION ----------------
 TEAM = 22
 CLIP_ID = 0
-PORT = "COM5"
+PORT = "/dev/cu.usbmodem1101"
 BAUD = 2000000
 SAMPLES_PER_PACKET = 320
 
@@ -42,7 +42,8 @@ def make_payload(x, fmt):
 
 
 # ---------------- BENCHMARK ----------------
-board = Board(PORT, baud=BAUD)
+board = Board(PORT, baud=921600)
+
 results = []
 
 try:
@@ -88,6 +89,7 @@ try:
 
             print("Required bandwidth:", required, "B/s")
             print("Measured throughput:", round(throughput, 2), "B/s")
+            print("Board time:", summary.get("ms"), "ms  (real time = about 1000 ms)")
             print("Send time:", round(result["send_seconds"], 4), "s")
             print("Samples received:", summary.get("samples"))
             print("CRC errors:", summary.get("bad_crc"))

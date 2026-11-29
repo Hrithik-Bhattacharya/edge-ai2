@@ -1,0 +1,7 @@
+true/predicted,_silence,_unknown,go,off,on,stop
+_silence,0,0,0,0,0,8
+_unknown,0,8,0,0,0,0
+go,0,8,0,0,0,0
+off,0,3,0,0,1,4
+on,0,7,0,0,0,1
+stop,0,5,0,0,1,2

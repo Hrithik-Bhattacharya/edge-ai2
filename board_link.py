@@ -144,13 +144,46 @@ class Board:
         skip               frame numbers to deliberately NOT send (to test your loss accounting)
         """
         bps = _FMT_BYTES[fmt]
+
         if len(payload) % bps:
             raise ValueError("payload length is not a whole number of samples")
-        if samples_per_packet * bps > 4096:
+
+        if (isinstance(samples_per_packet, bool)
+                or not isinstance(samples_per_packet, (int, np.integer))
+                or samples_per_packet <= 0):
+            raise ValueError("samples_per_packet must be a positive integer")
+
+        samples_per_packet = int(samples_per_packet)
+
+        if samples_per_packet > 4096 // bps:
             raise ValueError("a frame can carry at most 4096 bytes")
+
         n_samples = len(payload) // bps
-        line = (f"STREAM fs={fs} fmt={fmt} scale={scale} win={win} hop={hop} nfft={nfft} "
-                f"mels={mels} mfcc={mfcc} feat={int(feat)} store={store} max={max_bytes or len(payload)}")
+
+        if n_samples >= 2**32:
+            raise ValueError("Stream exceeds supported sample count")
+
+        total_packets = (
+            n_samples + samples_per_packet - 1
+        ) // samples_per_packet
+
+        if total_packets > 0xFFFFFFFE:
+            raise ValueError("Stream exceeds supported packet count")
+
+        line = (
+            f"STREAM fs={fs} fmt={fmt} scale={scale} "
+            f"win={win} hop={hop} nfft={nfft} "
+            f"mels={mels} mfcc={mfcc} feat={int(feat)} "
+            f"store={store} max={max_bytes or len(payload)} "
+            f"spp={samples_per_packet}"
+        )
+
+        if "\r" in line or "\n" in line:
+            raise ValueError("STREAM command contains a newline")
+
+        if len(line.encode("ascii")) > 159:
+            raise ValueError("STREAM command exceeds board line buffer")
+
         rep = self.cmd(line)
         if not rep.startswith("READY"):
             raise RuntimeError(rep)
